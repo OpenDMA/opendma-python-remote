@@ -1,6 +1,7 @@
 from typing import Any, Optional
 from collections.abc import Iterable, Iterator
 from io import BytesIO
+from itertools import chain
 from base64 import b64decode
 from dateutil.parser import isoparse
 from opendma.api import OdmaType, OdmaQName, OdmaGuid, OdmaId, OdmaContent, OdmaProperty, OdmaPropertyImpl
@@ -111,6 +112,10 @@ class RemoteConnection:
             and (int(version[0]), int(version[1])) >= (0, 9)
         )
 
+    @property
+    def supports_type_lookup(self) -> bool:
+        return self._is_service_version_0_9_or_newer
+
     def get_service_wire_data(self) -> ServerRootWireModel:
         try:
             url = f"{self._endpoint}/"
@@ -155,6 +160,24 @@ class RemoteConnection:
             if include is not None:
                 url += f"?include={quote(include, safe='')}"
 
+        return self._get_object_wire_response(url, repository_id, object_id, params)
+
+    def get_type_wire_data(self, repository_id: OdmaId, qname: OdmaQName) -> OdmaObjectWireModel:
+        return self._get_object_wire_response(
+            f"{self._endpoint}/type",
+            repository_id,
+            params={"repoId": str(repository_id), "qname": str(qname)},
+            not_found_message=f"Class or aspect `{qname}` not found in repository `{repository_id}`",
+        )
+
+    def _get_object_wire_response(
+        self,
+        url: str,
+        repository_id: OdmaId,
+        object_id: Optional[OdmaId] = None,
+        params: Optional[dict[str, str]] = None,
+        not_found_message: Optional[str] = None,
+    ) -> OdmaObjectWireModel:
         try:
             if self._trace_requests > 0:
                 trace_url = f"{url}?{urlencode(params)}" if params else url
@@ -166,7 +189,9 @@ class RemoteConnection:
             if response.status_code == 401:
                 raise OdmaAuthenticationException()
             if response.status_code == 404:
-                raise OdmaObjectNotFoundException(repositoryId=repository_id, objectId=object_id)
+                raise OdmaObjectNotFoundException(
+                    repositoryId=repository_id, objectId=object_id, message=not_found_message
+                )
 
             response.raise_for_status()
             data = response.json()
@@ -649,6 +674,50 @@ class OdmaRemoteSession(OdmaSession):
         if isinstance(object, OdmaObject):
             return object
         raise OdmaServiceException("Endpoint did not return valid OdmaObject object")
+
+    def get_object_by_path(
+        self,
+        repository_id: OdmaId,
+        path: str,
+        property_names: Optional[list[OdmaQName]],
+    ) -> OdmaObject:
+        raise NotImplementedError("Object lookup by path is not implemented by the remote client")
+
+    def get_type(self, repository_id: OdmaId, classOrAspectName: OdmaQName) -> OdmaClass:
+        if self._connection.supports_type_lookup:
+            wire = self._connection.get_type_wire_data(repository_id, classOrAspectName)
+            object_data = object_data_from_wire(wire=wire, connection=self._connection, repository_id=repository_id)
+            odma_type = odma_object_from_object_data(object_data, self._connection, repository_id)
+            if isinstance(odma_type, OdmaClass):
+                return odma_type
+            raise OdmaServiceException("Endpoint did not return a valid OdmaClass object")
+
+        repository = self.get_repository(repository_id)
+        pending: list[Iterator[OdmaClass]] = [
+            chain((repository.get_root_class(),), repository.get_root_aspects())
+        ]
+        visited: set[OdmaQName] = set()
+
+        while pending:
+            candidate = next(pending[-1], None)
+            if candidate is None:
+                pending.pop()
+                continue
+            name = candidate.get_qname()
+            if name in visited:
+                continue
+            if name == classOrAspectName:
+                return candidate
+            visited.add(name)
+            for aspect in chain(candidate.get_aspects(), candidate.get_included_aspects()):
+                if aspect.get_qname() == classOrAspectName:
+                    return aspect
+            pending.append(iter(candidate.get_sub_classes()))
+
+        raise OdmaObjectNotFoundException(
+            repositoryId=repository_id,
+            message=f"Class or aspect `{classOrAspectName}` not found in repository `{repository_id}`",
+        )
 
     def search(self, repository_id: OdmaId, query_language: OdmaQName, query: str) -> OdmaSearchResult:
         wire = self._connection.post_search_wire_data(repository_id=repository_id, language=query_language, query=query)
