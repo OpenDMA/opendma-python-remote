@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from collections.abc import Iterable, Iterator
 from io import BytesIO
 from itertools import chain
@@ -129,10 +129,7 @@ class RemoteConnection:
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
-            if response.status_code == 401:
-                raise OdmaAuthenticationException()
-
-            response.raise_for_status()
+            self._check_response(response)
             data = response.json()
             if self._trace_requests > 2:
                 print(f"<<<< {data}")
@@ -203,14 +200,7 @@ class RemoteConnection:
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
-            if response.status_code == 401:
-                raise OdmaAuthenticationException()
-            if response.status_code == 404:
-                raise OdmaObjectNotFoundException(
-                    repositoryId=repository_id, objectId=object_id, message=not_found_message
-                )
-
-            response.raise_for_status()
+            self._check_response(response, repository_id, object_id, not_found_message=not_found_message)
             data = response.json()
             if self._trace_requests > 2:
                 print(f"<<<< {data}")
@@ -239,14 +229,7 @@ class RemoteConnection:
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
-            if response.status_code == 400:
-                raise OdmaQuerySyntaxException(response.text)
-            if response.status_code == 401:
-                raise OdmaAuthenticationException()
-            if response.status_code == 404:
-                raise OdmaObjectNotFoundException(repositoryId=repository_id)
-
-            response.raise_for_status()
+            self._check_response(response, repository_id, is_search=True)
             data = response.json()
             if self._trace_requests > 2:
                 print(f"<<<< {data}")
@@ -259,20 +242,82 @@ class RemoteConnection:
             raise OdmaServiceException(f"Invalid JSON in response: {e}") from e
 
     def access_stream(self, repository_id: str, content_id: str) -> BytesIO:
-        encoded_repoid = quote(str(repository_id), safe="")
-        encoded_contentid = quote(str(content_id), safe="")
-        url = f"{self._endpoint}/bin/{encoded_repoid}/{encoded_contentid}"
+        params = None
+        if self._is_service_version_0_9_or_newer:
+            url = f"{self._endpoint}/bin"
+            params = {"repoId": str(repository_id), "contentId": content_id}
+        else:
+            encoded_repoid = quote(str(repository_id), safe="")
+            encoded_contentid = quote(str(content_id), safe="")
+            url = f"{self._endpoint}/bin/{encoded_repoid}/{encoded_contentid}"
         try:
             if self._trace_requests > 0:
-                print(f">>>> {url}")
-            response = self._session.get(url)
-            response.raise_for_status()
+                trace_url = f"{url}?{urlencode(params)}" if params else url
+                print(f">>>> {trace_url}")
+            response = self._session.get(url, params=params)
+            self._check_response(
+                response,
+                repository_id,
+                not_found_message=f"Content stream not found in repository `{repository_id}`",
+            )
             return BytesIO(response.content)
         except requests.RequestException as e:
             raise OdmaServiceException(f"HTTP request failed: {e}") from e
 
+    def _check_response(
+        self,
+        response: requests.Response,
+        repository_id: Optional[Union[OdmaId, str]] = None,
+        object_id: Optional[OdmaId] = None,
+        *,
+        is_search: bool = False,
+        not_found_message: Optional[str] = None,
+    ) -> None:
+        status = response.status_code
+        if 200 <= status < 300:
+            return
+        if status == 401:
+            raise OdmaAuthenticationException()
+        if status == 404 and repository_id is not None:
+            raise OdmaObjectNotFoundException(
+                repositoryId=OdmaId(repository_id) if isinstance(repository_id, str) else repository_id,
+                objectId=object_id, message=not_found_message
+            )
+
+        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        is_problem = media_type == "application/problem+json"
+        problem_type = None
+        message = None
+        if is_problem:
+            try:
+                problem = response.json()
+            except ValueError:
+                problem = None
+            if isinstance(problem, dict):
+                problem_type = _problem_string(problem, "type")
+                message = _problem_string(problem, "detail") or _problem_string(problem, "title")
+        else:
+            message = response.text
+
+        if is_search:
+            if status == 422:
+                raise OdmaQuerySyntaxException(message or "OpenDMA rejected the query expression or query language.")
+            if status == 400 and not self._is_service_version_0_9_or_newer and not is_problem:
+                raise OdmaQuerySyntaxException(message or "OpenDMA rejected the query expression or query language.")
+
+        summary = f"HTTP {status}"
+        if problem_type:
+            summary += f" ({problem_type})"
+        message = message or response.reason
+        raise OdmaServiceException(f"{summary}: {message}" if message else summary)
+
     def close(self) -> None:
         self._session.close()
+
+
+def _problem_string(problem: dict[str, Any], key: str) -> Optional[str]:
+    value = problem.get(key)
+    return value if isinstance(value, str) and value.strip() else None
 
 
 class ObjectData:
