@@ -10,7 +10,7 @@ from opendma.api import odma_create_proxy, PROPERTY_CLASS, PROPERTY_ASPECTS
 from pydantic import BaseModel, Field, field_validator, ValidationError
 import requests
 from requests.auth import HTTPBasicAuth
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 
 class ServerRootWireModel(BaseModel):
@@ -94,12 +94,22 @@ class OdmaSearchWireModel(BaseModel):
 class RemoteConnection:
     _endpoint: str
     _session: requests.Session
-    _trace_requests: int = 0
+    _trace_requests: int
+    _is_service_version_0_9_or_newer: bool
 
     def __init__(self, session: requests.Session, endpoint: str, trace_requests: int = 0):
         self._endpoint = endpoint.rstrip("/")
         self._session = session
         self._trace_requests = trace_requests
+        self._is_service_version_0_9_or_newer = False
+
+    def configure_service_version(self, service_version: str) -> None:
+        version = service_version.strip().split(".")
+        self._is_service_version_0_9_or_newer = (
+            len(version) >= 2
+            and all(part.isascii() and part.isdecimal() for part in version)
+            and (int(version[0]), int(version[1])) >= (0, 9)
+        )
 
     def get_service_wire_data(self) -> ServerRootWireModel:
         try:
@@ -126,22 +136,30 @@ class RemoteConnection:
             raise OdmaServiceException(f"Invalid JSON in response: {e}") from e
 
     def get_object_wire_data(self, repository_id: OdmaId, object_id: Optional[OdmaId] = None, include: Optional[str] = None) -> OdmaObjectWireModel:
-        encoded_repoid = quote(str(repository_id), safe="")
-        encoded_objid = quote(str(object_id), safe="") if object_id is not None else None
-        encoded_include = quote(include, safe="") if include is not None else None
-
-        if object_id is None:
-            url = f"{self._endpoint}/obj/{encoded_repoid}"
+        params = None
+        if self._is_service_version_0_9_or_newer:
+            params = {"repoId": str(repository_id)}
+            if object_id is None:
+                url = f"{self._endpoint}/repo"
+            else:
+                url = f"{self._endpoint}/obj"
+                params["objId"] = str(object_id)
+            if include is not None:
+                params["include"] = include
         else:
-            url = f"{self._endpoint}/obj/{encoded_repoid}/{encoded_objid}"
-
-        if include is not None:
-            url += f"?include={encoded_include}"
+            encoded_repoid = quote(str(repository_id), safe="")
+            url = f"{self._endpoint}/obj/{encoded_repoid}"
+            if object_id is not None:
+                encoded_objid = quote(str(object_id), safe="")
+                url += f"/{encoded_objid}"
+            if include is not None:
+                url += f"?include={quote(include, safe='')}"
 
         try:
             if self._trace_requests > 0:
-                print(f">>>> {url}")
-            response = self._session.get(url)
+                trace_url = f"{url}?{urlencode(params)}" if params else url
+                print(f">>>> {trace_url}")
+            response = self._session.get(url, params=params)
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
@@ -163,9 +181,13 @@ class RemoteConnection:
             raise OdmaServiceException(f"Failed to deserialize OdmaObject: {e}") from e
 
     def post_search_wire_data(self, repository_id: OdmaId, language: OdmaQName, query: str) -> OdmaSearchWireModel:
-        encoded_repoid = quote(str(repository_id), safe="")
-        url = f"{self._endpoint}/search/{encoded_repoid}"
         payload = {"language": str(language), "query": query}
+        if self._is_service_version_0_9_or_newer:
+            url = f"{self._endpoint}/search"
+            payload["repoId"] = str(repository_id)
+        else:
+            encoded_repoid = quote(str(repository_id), safe="")
+            url = f"{self._endpoint}/search/{encoded_repoid}"
 
         try:
             if self._trace_requests > 0:
@@ -652,4 +674,5 @@ def connect(endpoint: str, username: Optional[str] = None, password: Optional[st
         session.auth = HTTPBasicAuth(username, password)
     conn = RemoteConnection(session, endpoint, requestTraceLevel)
     wire = conn.get_service_wire_data()
+    conn.configure_service_version(wire.serviceVersion)
     return OdmaRemoteSession(connection=conn, odmaVersion=wire.opendmaVersion, serviceVersion=wire.serviceVersion, repositories=wire.repositories, supported_query_languages=wire.supportedQueryLanguages)
