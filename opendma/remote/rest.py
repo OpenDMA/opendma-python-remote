@@ -116,6 +116,10 @@ class RemoteConnection:
     def supports_type_lookup(self) -> bool:
         return self._is_service_version_0_9_or_newer
 
+    @property
+    def supports_object_path_lookup(self) -> bool:
+        return self._is_service_version_0_9_or_newer
+
     def get_service_wire_data(self) -> ServerRootWireModel:
         try:
             url = f"{self._endpoint}/"
@@ -161,6 +165,19 @@ class RemoteConnection:
                 url += f"?include={quote(include, safe='')}"
 
         return self._get_object_wire_response(url, repository_id, object_id, params)
+
+    def get_object_by_path_wire_data(
+        self, repository_id: OdmaId, path: str, include: Optional[str] = None
+    ) -> OdmaObjectWireModel:
+        params = {"repoId": str(repository_id), "path": path}
+        if include is not None:
+            params["include"] = include
+        return self._get_object_wire_response(
+            f"{self._endpoint}/obj-by-path",
+            repository_id,
+            params=params,
+            not_found_message=f"Object at path `{path}` not found in repository `{repository_id}`",
+        )
 
     def get_type_wire_data(self, repository_id: OdmaId, qname: OdmaQName) -> OdmaObjectWireModel:
         return self._get_object_wire_response(
@@ -661,13 +678,7 @@ class OdmaRemoteSession(OdmaSession):
         raise OdmaServiceException("Endpoint did not return valid OdmaRepository object")
 
     def get_object(self, repository_id: OdmaId, object_id: OdmaId, property_names: Optional[list[OdmaQName]]) -> OdmaObject:
-        include = None
-        if property_names is not None:
-            include_parts = []
-            for prop_name in property_names:
-                include_parts.append(escape_include(prop_name))
-            include_parts.append("default")
-            include = ";".join(include_parts)
+        include = self._object_lookup_include(property_names)
         wire = self._connection.get_object_wire_data(repository_id=repository_id, object_id=object_id, include=include)
         object_data = object_data_from_wire(wire=wire, connection=self._connection, repository_id=repository_id)
         object = odma_object_from_object_data(object_data, self._connection, repository_id)
@@ -681,7 +692,23 @@ class OdmaRemoteSession(OdmaSession):
         path: str,
         property_names: Optional[list[OdmaQName]],
     ) -> OdmaObject:
-        raise NotImplementedError("Object lookup by path is not implemented by the remote client")
+        if not self._connection.supports_object_path_lookup:
+            raise OdmaServiceException(
+                "The server does not support OpenDMA REST service version 0.9 or newer, which object lookup by path requires"
+            )
+
+        include = self._object_lookup_include(property_names)
+        wire = self._connection.get_object_by_path_wire_data(repository_id, path, include)
+        object_data = object_data_from_wire(wire=wire, connection=self._connection, repository_id=repository_id)
+        return odma_object_from_object_data(object_data, self._connection, repository_id)
+
+    @staticmethod
+    def _object_lookup_include(property_names: Optional[list[OdmaQName]]) -> Optional[str]:
+        if property_names is None:
+            return None
+        include_parts = [escape_include(prop_name) for prop_name in property_names]
+        include_parts.append("default")
+        return ";".join(include_parts)
 
     def get_type(self, repository_id: OdmaId, classOrAspectName: OdmaQName) -> OdmaClass:
         if self._connection.supports_type_lookup:
