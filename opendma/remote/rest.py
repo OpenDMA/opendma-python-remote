@@ -1,6 +1,8 @@
 import re
 from typing import Any, Callable, Optional, Union
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from io import BytesIO
 from itertools import chain
 from base64 import b64decode
@@ -12,6 +14,7 @@ from opendma.api import odma_create_proxy, PROPERTY_CLASS, PROPERTY_ASPECTS
 from pydantic import BaseModel, Field, field_validator, ValidationError
 import requests
 from requests.auth import AuthBase, HTTPBasicAuth
+from requests.structures import CaseInsensitiveDict
 from requests.utils import parse_list_header
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -92,6 +95,44 @@ class OdmaSearchWireModel(BaseModel):
     model_config = { "arbitrary_types_allowed": True }
 
     items: list[OdmaObjectWireModel] = Field(default_factory=list)
+
+
+_AUDIT_CORRELATION_HEADER = "X-Correlation-ID"
+_audit_correlation_header: ContextVar[Optional[str]] = ContextVar("opendma_audit_correlation_header", default=None)
+
+
+@contextmanager
+def audit_correlation_id(correlation_id: str) -> Iterator[None]:
+    """Send an audit correlation ID on OpenDMA requests within this scope."""
+    if not isinstance(correlation_id, str):
+        raise TypeError("The audit correlation ID must be a string.")
+
+    # RFC 9651 Display Strings percent-encode these UTF-8 bytes with lowercase hex.
+    value = "".join(
+        chr(byte) if 0x20 <= byte <= 0x7e and byte not in (0x22, 0x25) else f"%{byte:02x}"
+        for byte in correlation_id.encode("utf-8")
+    )
+    token = _audit_correlation_header.set(f'%"{value}"')
+    try:
+        yield
+    finally:
+        _audit_correlation_header.reset(token)
+
+
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    parsed = urlsplit(url)
+    port = parsed.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme, parsed.hostname, port
+
+
+class _RemoteHttpSession(requests.Session):
+    def rebuild_auth(self, prepared_request: requests.PreparedRequest, response: requests.Response) -> None:
+        super().rebuild_auth(prepared_request, response)
+        if _AUDIT_CORRELATION_HEADER in prepared_request.headers:
+            if _origin(response.request.url) != _origin(prepared_request.url):
+                prepared_request.headers.pop(_AUDIT_CORRELATION_HEADER, None)
 
 
 class _BearerAuth(AuthBase):
@@ -289,6 +330,12 @@ class RemoteConnection:
             raise OdmaServiceException(f"HTTP request failed: {e}") from e
 
     def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        audit_header = _audit_correlation_header.get()
+        if audit_header is not None:
+            headers = CaseInsensitiveDict(kwargs.get("headers") or {})
+            headers[_AUDIT_CORRELATION_HEADER] = audit_header
+            kwargs["headers"] = headers
+
         if self._token_provider is None:
             return self._session.request(method, url, **kwargs)
 
@@ -889,7 +936,7 @@ def connect(
         if urlsplit(endpoint).scheme != "https":
             raise ValueError("Bearer authentication requires an HTTPS endpoint.")
 
-    session = requests.Session()
+    session = _RemoteHttpSession()
     try:
         if access_token is not None:
             session.auth = _BearerAuth(access_token)

@@ -1,1 +1,1 @@
-from .rest import connect
+from .rest import audit_correlation_id, connect

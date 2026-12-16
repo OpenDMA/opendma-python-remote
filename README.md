@@ -43,6 +43,27 @@ with `True` and retries the request once when the provider supplies a different
 token. The application handles sign-in and token renewal. A static access token
 must be replaced by reconnecting with a fresh token.
 
+### Audit correlation ID
+
+Use `audit_correlation_id()` to attach your application's existing activity ID,
+such as a chat ID, to all OpenDMA requests made inside the block.
+
+```python
+from opendma.remote import audit_correlation_id
+
+with audit_correlation_id("chat/Demo/42"):
+    results = session.search(repository_id, query_language, query)
+    for obj in results.get_objects():
+        print(obj.get_id())
+```
+
+Pass the original string. The client encodes it as an RFC 9651 Display String
+in the `X-Correlation-ID` request header. Keep the scope open while consuming
+results or reading content so any lazy lookups and download requests carry the
+same ID. Wrap `connect()` in the scope if discovery should also carry it.
+Nested scopes restore the previous ID on exit. Requests outside a scope omit
+the header.
+
 ## Example
 
 Run the tutorial REST service docker container:
