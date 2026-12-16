@@ -1,4 +1,5 @@
-from typing import Any, Optional, Union
+import re
+from typing import Any, Callable, Optional, Union
 from collections.abc import Iterable, Iterator
 from io import BytesIO
 from itertools import chain
@@ -6,12 +7,13 @@ from base64 import b64decode
 from dateutil.parser import isoparse
 from opendma.api import OdmaType, OdmaQName, OdmaGuid, OdmaId, OdmaContent, OdmaProperty, OdmaPropertyImpl
 from opendma.api import OdmaCoreObject, OdmaObject, OdmaRepository, OdmaSession, OdmaSearchResult, OdmaClass
-from opendma.api import OdmaServiceException, OdmaObjectNotFoundException, OdmaPropertyNotFoundException, OdmaAuthenticationException, OdmaQuerySyntaxException
+from opendma.api import OdmaAccessDeniedException, OdmaServiceException, OdmaObjectNotFoundException, OdmaPropertyNotFoundException, OdmaAuthenticationException, OdmaQuerySyntaxException
 from opendma.api import odma_create_proxy, PROPERTY_CLASS, PROPERTY_ASPECTS
 from pydantic import BaseModel, Field, field_validator, ValidationError
 import requests
-from requests.auth import HTTPBasicAuth
-from urllib.parse import quote, urlencode
+from requests.auth import AuthBase, HTTPBasicAuth
+from requests.utils import parse_list_header
+from urllib.parse import quote, urlencode, urlsplit
 
 
 class ServerRootWireModel(BaseModel):
@@ -92,16 +94,38 @@ class OdmaSearchWireModel(BaseModel):
     items: list[OdmaObjectWireModel] = Field(default_factory=list)
 
 
+class _BearerAuth(AuthBase):
+    _credential_pattern = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+    def __init__(self, token: str):
+        if not isinstance(token, str) or not self._credential_pattern.fullmatch(token):
+            raise ValueError("Invalid Bearer access token.")
+        self.token = token
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["Authorization"] = f"Bearer {self.token}"
+        return request
+
+
 class RemoteConnection:
     _endpoint: str
     _session: requests.Session
     _trace_requests: int
     _is_service_version_0_9_or_newer: bool
+    _token_provider: Optional[Callable[[bool], str]]
 
-    def __init__(self, session: requests.Session, endpoint: str, trace_requests: int = 0):
+    def __init__(
+        self,
+        session: requests.Session,
+        endpoint: str,
+        trace_requests: int = 0,
+        *,
+        token_provider: Optional[Callable[[bool], str]] = None,
+    ):
         self._endpoint = endpoint.rstrip("/")
         self._session = session
         self._trace_requests = trace_requests
+        self._token_provider = token_provider
         self._is_service_version_0_9_or_newer = False
 
     def configure_service_version(self, service_version: str) -> None:
@@ -125,7 +149,7 @@ class RemoteConnection:
             url = f"{self._endpoint}/"
             if self._trace_requests > 0:
                 print(f">>>> {url}")
-            response = self._session.get(url)
+            response = self._request("GET", url)
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
@@ -196,7 +220,7 @@ class RemoteConnection:
             if self._trace_requests > 0:
                 trace_url = f"{url}?{urlencode(params)}" if params else url
                 print(f">>>> {trace_url}")
-            response = self._session.get(url, params=params)
+            response = self._request("GET", url, params=params)
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
@@ -225,7 +249,7 @@ class RemoteConnection:
             if self._trace_requests > 0:
                 print(f">>>> {url}")
                 print(f">>>> Payload: {payload}")
-            response = self._session.post(url, json=payload)
+            response = self._request("POST", url, json=payload)
             if self._trace_requests > 1:
                 print(f"<<<< Duration: {response.elapsed.total_seconds() * 1000:.0f}ms")
 
@@ -254,7 +278,7 @@ class RemoteConnection:
             if self._trace_requests > 0:
                 trace_url = f"{url}?{urlencode(params)}" if params else url
                 print(f">>>> {trace_url}")
-            response = self._session.get(url, params=params)
+            response = self._request("GET", url, params=params)
             self._check_response(
                 response,
                 repository_id,
@@ -263,6 +287,36 @@ class RemoteConnection:
             return BytesIO(response.content)
         except requests.RequestException as e:
             raise OdmaServiceException(f"HTTP request failed: {e}") from e
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        if self._token_provider is None:
+            return self._session.request(method, url, **kwargs)
+
+        auth = self._get_bearer_auth(force_refresh=False)
+        response = self._session.request(method, url, auth=auth, **kwargs)
+        if response.status_code != 401 or self._session.should_strip_auth(url, response.url):
+            return response
+
+        challenges = parse_list_header(response.headers.get("WWW-Authenticate", ""))
+        if not any(re.match(r"^bearer(?:$|[ \t]+(?![ \t]*=))", challenge.strip(), re.IGNORECASE | re.ASCII)
+                   for challenge in challenges):
+            return response
+
+        # Only the read operations in this client use this helper, including the search POST.
+        response.close()
+        refreshed_auth = self._get_bearer_auth(force_refresh=True)
+        if refreshed_auth.token == auth.token:
+            return response
+
+        return self._session.request(method, url, auth=refreshed_auth, **kwargs)
+
+    def _get_bearer_auth(self, force_refresh: bool) -> _BearerAuth:
+        assert self._token_provider is not None
+        try:
+            return _BearerAuth(self._token_provider(force_refresh))
+        except Exception:
+            # Provider errors may contain credentials, including refresh tokens.
+            raise OdmaAuthenticationException("The token provider could not supply a valid access token.") from None
 
     def _check_response(
         self,
@@ -298,6 +352,9 @@ class RemoteConnection:
                 message = _problem_string(problem, "detail") or _problem_string(problem, "title")
         else:
             message = response.text
+
+        if status == 403:
+            raise OdmaAccessDeniedException(message if is_problem and message else "Access denied.")
 
         if is_search:
             if status == 422:
@@ -809,11 +866,39 @@ class OdmaRemoteSession(OdmaSession):
 
 
 
-def connect(endpoint: str, username: Optional[str] = None, password: Optional[str] = None, requestTraceLevel: int = 0) -> OdmaRemoteSession:
+def connect(
+    endpoint: str,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    requestTraceLevel: int = 0,
+    *,
+    access_token: Optional[str] = None,
+    token_provider: Optional[Callable[[bool], str]] = None,
+) -> OdmaRemoteSession:
+    """Connect to OpenDMA with Basic credentials, an access token, or a token provider.
+
+    A token provider receives True when the server rejects a Bearer token and
+    the client needs a replacement. Otherwise it receives False and can reuse
+    or proactively renew its cached token. Bearer authentication requires HTTPS.
+    """
+    if access_token is not None and token_provider is not None:
+        raise ValueError("Choose either access_token or token_provider.")
+    if access_token is not None or token_provider is not None:
+        if username is not None or password is not None:
+            raise ValueError("Choose either Basic or Bearer authentication.")
+        if urlsplit(endpoint).scheme != "https":
+            raise ValueError("Bearer authentication requires an HTTPS endpoint.")
+
     session = requests.Session()
-    if username and password:
-        session.auth = HTTPBasicAuth(username, password)
-    conn = RemoteConnection(session, endpoint, requestTraceLevel)
-    wire = conn.get_service_wire_data()
-    conn.configure_service_version(wire.serviceVersion)
+    try:
+        if access_token is not None:
+            session.auth = _BearerAuth(access_token)
+        elif username and password:
+            session.auth = HTTPBasicAuth(username.encode("utf-8"), password.encode("utf-8"))
+        conn = RemoteConnection(session, endpoint, requestTraceLevel, token_provider=token_provider)
+        wire = conn.get_service_wire_data()
+        conn.configure_service_version(wire.serviceVersion)
+    except Exception:
+        session.close()
+        raise
     return OdmaRemoteSession(connection=conn, odmaVersion=wire.opendmaVersion, serviceVersion=wire.serviceVersion, repositories=wire.repositories, supported_query_languages=wire.supportedQueryLanguages)

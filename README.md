@@ -15,15 +15,33 @@ pip install opendma-remote
 ## Usage
 
 Import this module and use the `connect` function to establish an `OdmaSession`
-with a REST-ful OpenDMA service:
+with a REST-ful OpenDMA service. Use HTTPS when sending credentials.
 
 ```python
 import opendma.remote
 
-session = opendma.remote.connect(endpoint="http://127.0.0.1:8080/opendma/",
+session = opendma.remote.connect(endpoint="https://ecm.example.com/opendma/",
                                  username="user",
                                  password="secret")
 ```
+
+Pass an OAuth 2.0 access token intended for the OpenDMA API to use Bearer
+authentication.
+
+```python
+session = opendma.remote.connect(
+    endpoint="https://ecm.example.com/opendma/",
+    access_token=token,
+)
+```
+
+For a long-lived session, pass `token_provider` instead. The provider is a
+function that receives a boolean and returns an access token. When called with
+`False`, it can return a cached token or renew one that is about to expire. If
+the server returns `401` with a Bearer challenge, the client calls the provider
+with `True` and retries the request once when the provider supplies a different
+token. The application handles sign-in and token renewal. A static access token
+must be replaced by reconnecting with a fresh token.
 
 ## Example
 
