@@ -926,15 +926,13 @@ def connect(
 
     A token provider receives True when the server rejects a Bearer token and
     the client needs a replacement. Otherwise it receives False and can reuse
-    or proactively renew its cached token. Bearer authentication requires HTTPS.
+    or proactively renew its cached token.
     """
     if access_token is not None and token_provider is not None:
         raise ValueError("Choose either access_token or token_provider.")
     if access_token is not None or token_provider is not None:
         if username is not None or password is not None:
             raise ValueError("Choose either Basic or Bearer authentication.")
-        if urlsplit(endpoint).scheme != "https":
-            raise ValueError("Bearer authentication requires an HTTPS endpoint.")
 
     session = _RemoteHttpSession()
     try:

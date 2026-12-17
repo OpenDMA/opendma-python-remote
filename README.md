@@ -15,7 +15,8 @@ pip install opendma-remote
 ## Usage
 
 Import this module and use the `connect` function to establish an `OdmaSession`
-with a REST-ful OpenDMA service. Use HTTPS when sending credentials.
+with a REST-ful OpenDMA service. Use HTTPS in production when sending
+credentials. The client also accepts HTTP for local development and testing.
 
 ```python
 import opendma.remote
